@@ -84,6 +84,9 @@ MAX_SEEN = 1500            # сколько просмотренных объя�
 MAX_SEND_PER_CHECK = 10    # не больше стольких сообщений на мониторинг за одну проверку
 PRICE_DROP_MIN = 0.03      # снижение цены меньше 3% не считаем
 MARKET_DISCOUNT = 0.85     # «ниже рынка»: цена не выше 85% от средней
+SUB_PRICE_STARS = int(os.environ.get("SUB_PRICE_STARS", "200"))  # цена месяца в Telegram Stars
+SUB_DAYS = 30              # на сколько дней продлевает одна оплата
+SUB_WARN_DAYS = 2          # за сколько дней напомнить о конце подписки
 HEALTH_ALERT_AFTER = 3     # после скольких неудачных проверок подряд предупредить админа
 
 
@@ -125,7 +128,24 @@ def get_user(chat_id):
     u.setdefault("hidden", [])
     u.setdefault("price_alerts", True)
     u.setdefault("quiet", None)
+    u.setdefault("paid_until", 0)
     return u
+
+
+def has_access(chat_id, u):
+    """Админы пользуются бесплатно, остальные - пока действует подписка."""
+    return is_admin(chat_id) or u.get("paid_until", 0) > time.time()
+
+
+def sub_text(chat_id, u):
+    if is_admin(chat_id):
+        return "💳 Подписка: бесплатно (вы администратор)."
+    until = u.get("paid_until", 0)
+    if until > time.time():
+        left = max(1, round((until - time.time()) / 86400))
+        date = datetime.fromtimestamp(until, timezone(timedelta(hours=TZ_OFFSET_HOURS))).strftime("%d.%m.%Y")
+        return f"💳 Подписка активна до {date} (осталось ≈ {left} дн.)."
+    return "💳 Подписка не активна. Без неё мониторинг не работает."
 
 
 def is_allowed(chat_id):
@@ -165,6 +185,7 @@ MENU_KB = kb(
     [("➕ Добавить мониторинг", "add")],
     [("📋 Мои мониторинги", "list")],
     [("⚙️ Настройки", "settings")],
+    [("💳 Подписка", "sub")],
     [("✉️ Что написать продавцу", "tpl")],
     [("❓ Помощь", "help")],
 )
@@ -308,6 +329,78 @@ def show_settings(chat_id, u):
             [("🏠 Меню", "menu")]))
 
 
+# ---------- Подписка (Telegram Stars) ----------
+
+def show_sub(chat_id, u):
+    text = sub_text(chat_id, u)
+    if not is_admin(chat_id):
+        text += (f"\n\nОдин месяц ({SUB_DAYS} дней) стоит {SUB_PRICE_STARS} ⭐ Telegram Stars. "
+                 "Оплата проходит прямо в Telegram. Если подписка ещё действует, "
+                 "оплаченные дни добавятся к оставшимся.")
+        send(chat_id, text, kb([(f"⭐ Оплатить {SUB_PRICE_STARS} Stars", "buy")], [("🏠 Меню", "menu")]))
+    else:
+        send(chat_id, text, MENU_KB)
+
+
+def send_invoice(chat_id):
+    result = tg("sendInvoice", chat_id=chat_id,
+                title=f"Подписка на {SUB_DAYS} дней",
+                description=f"Доступ к боту «{SITE_NAME}» на {SUB_DAYS} дней.",
+                payload=f"sub{SUB_DAYS}", provider_token="", currency="XTR",
+                prices=[{"label": f"{SUB_DAYS} дней", "amount": SUB_PRICE_STARS}])
+    if not result.get("ok"):
+        send(chat_id, "Не удалось создать счёт. Попробуйте позже.", MENU_KB)
+
+
+def extend_subscription(chat_id, u, days):
+    """Продлевает подписку; если она успела закончиться, старые объявления не присылаем."""
+    now = time.time()
+    lapsed = u.get("paid_until", 0) <= now
+    u["paid_until"] = max(u.get("paid_until", 0), now) + days * 86400
+    u["warned"] = u["expired_notified"] = False
+    if lapsed:
+        for m in u["monitors"]:
+            m["reset"] = True
+    return u["paid_until"]
+
+
+def handle_payment(chat_id, payment):
+    u = get_user(chat_id)
+    if u is None or payment.get("currency") != "XTR":
+        return
+    until = extend_subscription(chat_id, u, SUB_DAYS)
+    u.setdefault("payments", []).append({"t": int(time.time()), "stars": payment.get("total_amount"),
+                                         "charge": payment.get("telegram_payment_charge_id")})
+    u["payments"] = u["payments"][-50:]
+    date = datetime.fromtimestamp(until, timezone(timedelta(hours=TZ_OFFSET_HOURS))).strftime("%d.%m.%Y")
+    send(chat_id, f"✅ Оплата получена. Подписка активна до {date}. Спасибо!", MENU_KB)
+    notify_admins(f"💰 Оплата {SITE_NAME}: {payment.get('total_amount')} ⭐ от {chat_id}")
+    save_users()
+
+
+def subscription_notices():
+    """Напоминает о конце подписки и сообщает, что она закончилась (один раз)."""
+    now = time.time()
+    for cid, u in users.items():
+        until = u.get("paid_until", 0)
+        if is_admin(cid) or not until:
+            continue
+        buy = kb([(f"⭐ Продлить за {SUB_PRICE_STARS} Stars", "buy")])
+        if until <= now and not u.get("expired_notified"):
+            u["expired_notified"] = True
+            send(cid, "⏰ Подписка закончилась, мониторинги остановлены. "
+                      "Ваши настройки сохранены, после оплаты всё продолжит работать.", buy)
+        elif now < until <= now + SUB_WARN_DAYS * 86400 and not u.get("warned"):
+            u["warned"] = True
+            send(cid, f"⏳ Подписка скоро закончится (меньше {SUB_WARN_DAYS + 1} дн.). "
+                      "Продлите заранее, чтобы не пропустить объявления.", buy)
+    save_users()
+
+
+NO_ACCESS = ("🔒 Для работы бота нужна подписка: "
+             f"{SUB_PRICE_STARS} ⭐ Telegram Stars за {SUB_DAYS} дней.")
+
+
 # ---------- Список и редактирование мониторингов ----------
 
 def show_list(chat_id, u, message_id=None):
@@ -348,6 +441,9 @@ def show_edit_menu(chat_id, mon):
 # ---------- Мастер добавления и редактирования ----------
 
 def start_add(chat_id, u):
+    if not has_access(chat_id, u):
+        send(chat_id, NO_ACCESS, kb([(f"⭐ Оплатить {SUB_PRICE_STARS} Stars", "buy")], [("🏠 Меню", "menu")]))
+        return
     if len(u["monitors"]) >= MAX_MONITORS:
         send(chat_id, f"Можно не больше {MAX_MONITORS} мониторингов. "
                       "Удалите ненужный в разделе «Мои мониторинги».", MENU_KB)
@@ -454,6 +550,14 @@ def handle_callback(chat_id, message_id, u, data, source=None):
     elif data == "cancel":
         u["state"] = None
         send(chat_id, "Отменено.", MENU_KB)
+    elif data == "sub":
+        u["state"] = None
+        show_sub(chat_id, u)
+    elif data == "buy":
+        if is_admin(chat_id):
+            show_sub(chat_id, u)
+        else:
+            send_invoice(chat_id)
     elif data == "settings":
         u["state"] = None
         show_settings(chat_id, u)
@@ -520,6 +624,19 @@ def handle_callback(chat_id, message_id, u, data, source=None):
 
 
 def process_update(upd):
+    pre = upd.get("pre_checkout_query")
+    if pre:
+        ok = pre.get("currency") == "XTR" and pre.get("invoice_payload") == f"sub{SUB_DAYS}"
+        if ok:
+            tg("answerPreCheckoutQuery", pre_checkout_query_id=pre["id"], ok="true")
+        else:
+            tg("answerPreCheckoutQuery", pre_checkout_query_id=pre["id"], ok="false",
+               error_message="Платёж не распознан, попробуйте ещё раз.")
+        return
+    paid = (upd.get("message") or {}).get("successful_payment")
+    if paid:
+        handle_payment(((upd["message"].get("chat") or {}).get("id")), paid)
+        return
     cb = upd.get("callback_query")
     if cb:
         tg("answerCallbackQuery", _quiet=True, callback_query_id=cb["id"])
@@ -562,6 +679,24 @@ def process_update(upd):
         start_add(chat_id, u)
     elif cmd == "/list":
         show_list(chat_id, u)
+    elif cmd in ("/sub", "/buy"):
+        show_sub(chat_id, u)
+    elif cmd == "/paysupport":
+        send(chat_id, "Вопросы по оплате: напишите администратору бота. "
+                      "Укажите, когда платили и сколько Stars.", MENU_KB)
+    elif cmd == "/grant" and is_admin(chat_id):
+        parts = arg.split()
+        if len(parts) != 2 or not parts[1].lstrip("-").isdigit() or not parts[0].isdigit():
+            send(chat_id, "Формат: /grant chat_id дни  (например: /grant 123456789 30)")
+            return
+        target = get_user(parts[0])
+        if target is None:
+            send(chat_id, "Нет места для нового пользователя.")
+            return
+        until = extend_subscription(parts[0], target, int(parts[1]))
+        date = datetime.fromtimestamp(until, timezone(timedelta(hours=TZ_OFFSET_HOURS))).strftime("%d.%m.%Y")
+        send(chat_id, f"Готово: у {parts[0]} подписка до {date}.")
+        send(parts[0], f"🎁 Вам открыт доступ на {parts[1]} дн. (до {date}).", MENU_KB)
     elif cmd == "/settings":
         show_settings(chat_id, u)
     elif cmd == "/cancel":
@@ -672,7 +807,9 @@ def record_cycle(success, error=""):
 
 
 def check_all():
-    jobs = [(cid, u, m) for cid, u in users.items() for m in u["monitors"] if not m["paused"]]
+    subscription_notices()
+    jobs = [(cid, u, m) for cid, u in users.items() if has_access(cid, u)
+            for m in u["monitors"] if not m["paused"]]
     if not jobs:
         return
     try:
@@ -704,6 +841,7 @@ def stats_text():
             if last_ok else "ещё не было")
     return (f"📊 {SITE_NAME}\n"
             f"Пользователей: {len(users)} из {MAX_USERS}\n"
+            f"С активной подпиской: {sum(1 for u in users.values() if u.get('paid_until', 0) > time.time())}\n"
             f"Мониторингов: {len(monitors)} (активных: {sum(1 for m in monitors if not m['paused'])})\n"
             f"Последняя успешная проверка: {when}\n"
             f"Неудачных проверок подряд: {_health['fails']}\n"
